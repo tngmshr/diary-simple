@@ -1,10 +1,14 @@
+import { isValidMasterKey } from './backup-crypto.js';
+
 export const DB_NAME = 'mainichi-diary-simple';
 export const DB_VERSION = 2;
 export const MAX_PHOTOS_PER_DAY = 10;
 export const LIST_PAGE_SIZE = 30;
 export const AUTOSAVE_DELAY_MS = 500;
+export const BACKUP_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_SETTINGS = Object.freeze({ fontSize: 'normal' });
 export const WEEKDAYS_JA = Object.freeze(['日', '月', '火', '水', '木', '金', '土']);
+const IN_APP_BROWSER_MARKERS = Object.freeze(['Line/', '; wv)', 'FBAN', 'FBAV', 'Instagram']);
 
 export function newId() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
@@ -606,6 +610,13 @@ export function parseHash(hash = '') {
   if (parts[0] === 'read' && parts.length === 2 && parseDateKey(parts[1])) {
     return { name: 'read', date: parts[1] };
   }
+  if (parts[0] === 'k') {
+    const candidate = parts.length === 2 ? parts[1] : '';
+    if (isValidMasterKey(candidate)) {
+      return { name: 'backup-key', key: candidate, valid: true };
+    }
+    return { name: 'backup-key', key: '', valid: false };
+  }
   return { name: 'home' };
 }
 
@@ -722,5 +733,130 @@ export function computePhotoMetaMerge(localPhoto, remoteMeta) {
   return {
     changed: true,
     photo: { ...localPhoto, removedAt: mergedRemoved }
+  };
+}
+
+export function hasLocalDiaryData(entries = [], photos = []) {
+  return buildDiaryList(entries, photos).length > 0;
+}
+
+export function isInAppBrowser(userAgent = '', { isStandalone = false } = {}) {
+  if (isStandalone) return false;
+  if (typeof userAgent !== 'string' || userAgent.length === 0) return false;
+  return IN_APP_BROWSER_MARKERS.some(marker => userAgent.includes(marker));
+}
+
+export function shouldShowInAppBrowserPrompt({
+  userAgent = '',
+  isStandalone = false,
+  entries = [],
+  photos = []
+} = {}) {
+  return isInAppBrowser(userAgent, { isStandalone }) && !hasLocalDiaryData(entries, photos);
+}
+
+export function buildChromeIntentUrl(currentUrl, key = undefined) {
+  let url;
+  try {
+    url = new URL(currentUrl);
+  } catch {
+    return '';
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return '';
+  }
+  const scheme = url.protocol === 'http:' ? 'http' : 'https';
+  let resolvedKey = '';
+  if (key !== undefined) {
+    resolvedKey = isValidMasterKey(key) ? key : '';
+  } else {
+    const parsed = parseHash(url.hash);
+    if (parsed.name === 'backup-key' && parsed.valid) {
+      resolvedKey = parsed.key;
+    }
+  }
+  const hashPart = resolvedKey ? `#/k/${resolvedKey}` : '';
+  return `intent://${url.host}${url.pathname}${url.search}${hashPart}#Intent;scheme=${scheme};package=com.android.chrome;end`;
+}
+
+export function formatBackupTimestamp(value) {
+  if (value == null || value === '') return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${month}月${day}日 ${hours}時${minutes}分`;
+}
+
+export function getBackupStatusDisplay({
+  hasKey = false,
+  lastSuccessAt = null,
+  keyAddedAt = null,
+  hasPendingOutbox = false,
+  stopStatus = null,
+  now = Date.now()
+} = {}) {
+  if (!hasKey) return null;
+
+  const isHardStopped = stopStatus === 401 || stopStatus === 507;
+  const baselineRaw = lastSuccessAt || keyAddedAt;
+  const baselineMs = baselineRaw != null
+    ? (typeof baselineRaw === 'number' ? baselineRaw : Date.parse(baselineRaw))
+    : NaN;
+  const nowMs = typeof now === 'number' ? now : Date.parse(now);
+  const isOverdue = Boolean(hasPendingOutbox)
+    && Number.isFinite(baselineMs)
+    && Number.isFinite(nowMs)
+    && (nowMs - baselineMs) > BACKUP_STALE_MS;
+
+  if (isHardStopped || isOverdue) {
+    return {
+      level: 'warning',
+      text: '控えを預けられていません。日記はこのスマホに残っています。家族に知らせてください。'
+    };
+  }
+
+  const formatted = lastSuccessAt ? formatBackupTimestamp(lastSuccessAt) : '';
+  if (formatted) {
+    return {
+      level: 'normal',
+      text: `控え: ${formatted}に預けました`
+    };
+  }
+  return {
+    level: 'normal',
+    text: '控え: これから預けます'
+  };
+}
+
+export function formatRestoreResult(result = {}) {
+  const restoredEntries = Number(result.restoredEntries) || 0;
+  const restoredPhotos = Number(result.restoredPhotos) || 0;
+  const failedCount = Number(result.failedCount) || 0;
+  const olderUsedCount = Number(result.olderUsedCount) || 0;
+  const totalLatest = Number(result.totalLatest) || 0;
+
+  if (totalLatest === 0 && failedCount === 0) {
+    return {
+      headline: '控えはまだありませんでした。',
+      notes: [],
+      hasFailures: false
+    };
+  }
+
+  const notes = [];
+  if (olderUsedCount > 0) {
+    notes.push(`最新の控えが壊れていたため、1つ前の版で戻した分が${olderUsedCount}件あります。`);
+  }
+  if (failedCount > 0) {
+    notes.push(`戻せなかった分が${failedCount}件あります。今ある日記は消えていません。`);
+  }
+
+  return {
+    headline: `日記を${restoredEntries}日分、写真を${restoredPhotos}枚戻しました。`,
+    notes,
+    hasFailures: failedCount > 0
   };
 }

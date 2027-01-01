@@ -262,6 +262,11 @@ export function saveBackupKeyIfEmpty(key, nowIso = new Date().toISOString()) {
           value: { key, createdAt: nowIso }
         });
 
+        settingsStore.put({
+          id: 'backup-status',
+          value: { keyAddedAt: nowIso, lastSuccessAt: null }
+        });
+
         const entriesReq = tx.objectStore('entries').getAll();
         entriesReq.onsuccess = () => {
           const entries = entriesReq.result || [];
@@ -441,10 +446,88 @@ export function applyRestoredPhoto(remoteMeta, binaryOrBlob) {
   );
 }
 
+export function loadBackupStatus() {
+  return runTransaction(['settings'], (tx, setResult) => {
+    const request = tx.objectStore('settings').get('backup-status');
+    request.onsuccess = () => {
+      const record = request.result;
+      setResult(record && record.value ? record.value : null);
+    };
+  }, 'readonly');
+}
+
+export function saveBackupStatus(patch = {}) {
+  return saveQueue.enqueue(() =>
+    runTransaction(['settings'], (tx, setResult) => {
+      const store = tx.objectStore('settings');
+      const request = store.get('backup-status');
+      request.onsuccess = () => {
+        const record = request.result;
+        const existing = record && record.value ? record.value : {};
+        const nextValue = {
+          keyAddedAt: existing.keyAddedAt ?? null,
+          lastSuccessAt: existing.lastSuccessAt ?? null,
+          ...patch
+        };
+        store.put({ id: 'backup-status', value: nextValue });
+        setResult(nextValue);
+      };
+    })
+  );
+}
+
+export function recordBackupSuccess(nowIso = new Date().toISOString()) {
+  return saveBackupStatus({ lastSuccessAt: nowIso });
+}
+
+export function loadBackupSummary() {
+  return runTransaction(['settings', 'outbox'], (tx, setResult) => {
+    const settingsStore = tx.objectStore('settings');
+    const outboxStore = tx.objectStore('outbox');
+    let backupRecord = null;
+    let statusRecord = null;
+    let pendingCount = 0;
+
+    const backupReq = settingsStore.get('backup');
+    backupReq.onsuccess = () => {
+      backupRecord = backupReq.result && backupReq.result.value ? backupReq.result.value : null;
+    };
+
+    const statusReq = settingsStore.get('backup-status');
+    statusReq.onsuccess = () => {
+      statusRecord = statusReq.result && statusReq.result.value ? statusReq.result.value : null;
+    };
+
+    const outboxReq = outboxStore.count();
+    outboxReq.onsuccess = () => {
+      pendingCount = Number(outboxReq.result) || 0;
+    };
+
+    const finishSummary = () => {
+      const hasKey = Boolean(
+        backupRecord && typeof backupRecord.key === 'string' && backupRecord.key.length > 0
+      );
+      const keyAddedAt = (statusRecord && statusRecord.keyAddedAt)
+        || (backupRecord && backupRecord.createdAt)
+        || null;
+      const lastSuccessAt = (statusRecord && statusRecord.lastSuccessAt) || null;
+      setResult({
+        hasKey,
+        keyAddedAt,
+        lastSuccessAt,
+        pendingCount
+      });
+    };
+
+    outboxReq.addEventListener('success', finishSummary);
+  }, 'readonly');
+}
+
 export function createBackupStore() {
   return {
     getBackupKey,
     saveBackupKeyIfEmpty,
+    recordBackupSuccess,
     listOutbox,
     getEntry: getEntryForBackup,
     getPhoto: getPhotoForBackup,

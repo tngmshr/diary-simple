@@ -4,24 +4,33 @@ import {
   LIST_PAGE_SIZE,
   MAX_PHOTOS_PER_DAY,
   appendSpokenText,
+  buildChromeIntentUrl,
   buildDiaryList,
   buildHash,
   createEntrySaveCoordinator,
   formatDateKey,
+  formatRestoreResult,
   getAdjacentDates,
+  getBackupStatusDisplay,
   getYearFromDateKey,
   groupDiaryListByYear,
+  hasLocalDiaryData,
   isActivePhoto,
+  isInAppBrowser,
   mergeReloadedEntries,
   paginateItems,
-  parseHash
+  parseHash,
+  shouldShowInAppBrowserPrompt
 } from './core.js';
 import {
   addPhoto,
   createBackupStore,
   formatDbError,
+  getBackupKey,
   loadAll,
+  loadBackupSummary,
   markPhotoRemoved,
+  saveBackupKeyIfEmpty,
   saveEntry,
   saveSettings,
   whenSavesIdle
@@ -31,9 +40,14 @@ import { createBackupSync } from './backup-sync.js';
 import { createPhotoUrlPool, processPhotoFiles } from './photos.js';
 import { createSpeechController } from './speech.js';
 import {
+  renderBackupConfirmView,
+  renderBackupMessageView,
+  renderBackupReadyView,
+  renderBackupRestoreView,
   renderDoneView,
   renderFatalErrorView,
   renderHomeView,
+  renderInAppBrowserView,
   renderListView,
   renderReadView,
   renderUnsavedBanner,
@@ -47,6 +61,7 @@ const state = {
   entries: [],
   photos: [],
   settings: { ...DEFAULT_SETTINGS },
+  backupSummary: { hasKey: false, keyAddedAt: null, lastSuccessAt: null, pendingCount: 0 },
   currentRoute: { name: 'home' },
   listVisibleCount: LIST_PAGE_SIZE
 };
@@ -56,9 +71,19 @@ let listScrollY = 0;
 let appInitialized = false;
 let refreshSeq = 0;
 let retryingFailedSaves = false;
+let backupFlowSeq = 0;
+let suppressPairedHashChange = false;
+let restoreInProgress = false;
+let lastHomeBackupStatusKey = '';
 
 const backupSync = BACKUP_ENDPOINT
-  ? createBackupSync({ endpoint: BACKUP_ENDPOINT, store: createBackupStore() })
+  ? createBackupSync({
+      endpoint: BACKUP_ENDPOINT,
+      store: createBackupStore(),
+      onSyncComplete: () => {
+        void refreshBackupSummaryAndHome();
+      }
+    })
   : null;
 
 async function saveEntryAndNotifyBackup(entry, versionSnapshot) {
@@ -191,8 +216,79 @@ function scheduleAutosave(session) {
   }, AUTOSAVE_DELAY_MS);
 }
 
+function isStandaloneMode() {
+  try {
+    if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) {
+      return true;
+    }
+  } catch {
+    // 非対応環境では navigator.standalone を見る。
+  }
+  return navigator.standalone === true;
+}
+
+function scrubKeyFromLocation() {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('openExternalBrowser');
+    const cleanUrl = `${url.pathname}${url.search}#/`;
+    window.history.replaceState({ fromApp: true, route: { name: 'home' } }, '', cleanUrl);
+  } catch {
+    window.history.replaceState({ fromApp: true, route: { name: 'home' } }, '', '#/');
+  }
+}
+
+function getCurrentBackupStatus() {
+  const stopStatus = backupSync ? backupSync.getState().stopStatus : null;
+  return getBackupStatusDisplay({
+    hasKey: state.backupSummary.hasKey,
+    lastSuccessAt: state.backupSummary.lastSuccessAt,
+    keyAddedAt: state.backupSummary.keyAddedAt,
+    hasPendingOutbox: state.backupSummary.pendingCount > 0,
+    stopStatus
+  });
+}
+
+function serializeBackupStatus(status) {
+  return status ? `${status.level}:${status.text}` : '';
+}
+
+async function refreshBackupSummaryAndHome() {
+  if (!appInitialized) return;
+  try {
+    state.backupSummary = await loadBackupSummary();
+  } catch {
+    return;
+  }
+  if (state.currentRoute.name !== 'home') return;
+  const nextKey = serializeBackupStatus(getCurrentBackupStatus());
+  if (nextKey !== lastHomeBackupStatusKey) {
+    renderHome();
+  }
+}
+
+async function reloadAppDataAfterRestore() {
+  const protectedBeforeLoad = saveCoordinator.getProtectedDates();
+  const [data, summary] = await Promise.all([
+    loadAll(),
+    loadBackupSummary().catch(() => state.backupSummary)
+  ]);
+  // 保存に失敗して画面側にだけ残っている文を、読み直しで消さない。
+  state.entries = mergeReloadedEntries(
+    state.entries,
+    data.entries,
+    new Set([...protectedBeforeLoad, ...saveCoordinator.getProtectedDates()])
+  );
+  state.photos = mergeReloadedEntries(state.photos, data.photos);
+  state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+  state.backupSummary = summary;
+  state.listVisibleCount = LIST_PAGE_SIZE;
+  listScrollY = 0;
+  applyFontSize(state.settings.fontSize);
+}
+
 function leaveWriteSession() {
-  if (!writeSession) return;
+  if (!writeSession) return Promise.resolve(true);
   const session = writeSession;
   session.speech.stop({ immediate: true });
   clearWriteTimer(session);
@@ -201,7 +297,7 @@ function leaveWriteSession() {
     session.saveSession.setText(session.view.textarea.value, { markSaving: false });
   }
   writeSession = null;
-  void session.saveSession.leave();
+  return session.saveSession.leave();
 }
 
 function goBackFallback() {
@@ -229,11 +325,14 @@ function renderHome() {
   const todayEntry = getEntryByDate(todayKey);
   const hasTodayText = Boolean(todayEntry && todayEntry.text && todayEntry.text.trim().length > 0);
   const hasTodayPhotos = getActivePhotosByDate(todayKey).length > 0;
+  const backupStatus = getCurrentBackupStatus();
+  lastHomeBackupStatusKey = serializeBackupStatus(backupStatus);
 
   const view = renderHomeView({
     todayKey,
     hasTodayEntry: hasTodayText || hasTodayPhotos,
     fontSize: state.settings.fontSize,
+    backupStatus,
     onWriteToday: () => {
       const writeDate = formatDateKey(new Date());
       navigateWithState({ name: 'write', date: writeDate });
@@ -252,6 +351,173 @@ function renderHome() {
     }
   });
   renderNode(view);
+}
+
+function renderInAppBrowser(key = '') {
+  state.currentRoute = { name: 'in-app-browser' };
+  const chromeUrl = buildChromeIntentUrl(window.location.href, key);
+  renderNode(renderInAppBrowserView({ chromeUrl }));
+  window.scrollTo(0, 0);
+}
+
+function renderBackupReady() {
+  state.currentRoute = { name: 'backup' };
+  const isEmptyDevice = !hasLocalDiaryData(state.entries, state.photos);
+  const view = renderBackupReadyView({
+    isEmptyDevice,
+    onBack: () => navigateWithState({ name: 'home' }, { replace: true }),
+    onWrite: () => navigateWithState({ name: 'write', date: formatDateKey(new Date()) }),
+    onRestore: () => renderBackupRestore()
+  });
+  renderNode(view);
+  window.scrollTo(0, 0);
+}
+
+function renderBackupRestore() {
+  state.currentRoute = { name: 'backup' };
+  const goHomeReplace = () => navigateWithState({ name: 'home' }, { replace: true });
+
+  const view = renderBackupRestoreView({
+    onBack: () => renderBackupReady(),
+    onGoHome: goHomeReplace,
+    onStartRestore: async () => {
+      if (restoreInProgress) return;
+      if (!backupSync) {
+        view.setPhase('error', {
+          message: '控えの準備がまだできていません。今ある日記は消えていません。'
+        });
+        return;
+      }
+      restoreInProgress = true;
+      view.setPhase('running');
+      try {
+        const result = await backupSync.restoreAll();
+        await reloadAppDataAfterRestore();
+        view.setPhase('done', formatRestoreResult(result));
+      } catch (error) {
+        await reloadAppDataAfterRestore().catch(() => {});
+        const isAuthError = Boolean(
+          error && typeof error.message === 'string' && error.message.startsWith('控えの確認ができませんでした')
+        );
+        view.setPhase('error', {
+          message: isAuthError
+            ? '控えの確認ができませんでした。今ある日記は消えていません。鍵の設定を家族に確かめてもらってください。'
+            : '通信ができず、控えを戻せませんでした。今ある日記は消えていません。電波の良いところで、もう一度お試しください。'
+        });
+      } finally {
+        restoreInProgress = false;
+      }
+    }
+  });
+  renderNode(view.root);
+  window.scrollTo(0, 0);
+}
+
+async function openBackupKeyFlow(route) {
+  const seq = ++backupFlowSeq;
+  if (writeSession) {
+    await leaveWriteSession();
+  }
+  if (seq !== backupFlowSeq) return;
+
+  state.currentRoute = { name: 'backup' };
+  const goHomeReplace = () => navigateWithState({ name: 'home' }, { replace: true });
+
+  if (!BACKUP_ENDPOINT) {
+    renderNode(
+      renderBackupMessageView({
+        message: '控えの準備がまだできていません。',
+        onAction: goHomeReplace
+      })
+    );
+    window.scrollTo(0, 0);
+    return;
+  }
+
+  if (!route || !route.valid) {
+    renderNode(
+      renderBackupMessageView({
+        message: 'リンクが途中で切れているようです。送ってくれた家族に、もう一度送ってもらってください。',
+        isError: true,
+        onAction: goHomeReplace
+      })
+    );
+    window.scrollTo(0, 0);
+    return;
+  }
+
+  let existingKey = null;
+  try {
+    existingKey = await getBackupKey();
+  } catch (error) {
+    if (seq !== backupFlowSeq) return;
+    renderNode(
+      renderBackupMessageView({
+        message: formatDbError(error),
+        isError: true,
+        onAction: goHomeReplace
+      })
+    );
+    window.scrollTo(0, 0);
+    return;
+  }
+  if (seq !== backupFlowSeq) return;
+
+  if (existingKey && existingKey === route.key) {
+    renderBackupReady();
+    return;
+  }
+
+  if (existingKey && existingKey !== route.key) {
+    renderNode(
+      renderBackupMessageView({
+        message: 'この日記には、別の控えの設定がすでにあります。何も変えていません。',
+        onAction: goHomeReplace
+      })
+    );
+    window.scrollTo(0, 0);
+    return;
+  }
+
+  const confirmView = renderBackupConfirmView({
+    onBack: goHomeReplace,
+    onDecline: goHomeReplace,
+    onAccept: async () => {
+      confirmView.setBusy(true);
+      confirmView.setError('');
+      try {
+        const res = await saveBackupKeyIfEmpty(route.key);
+        if (seq !== backupFlowSeq) return;
+        if (!res.saved) {
+          const currentKey = await getBackupKey();
+          if (seq !== backupFlowSeq) return;
+          if (currentKey === route.key) {
+            renderBackupReady();
+          } else {
+            renderNode(
+              renderBackupMessageView({
+                message: 'この日記には、別の控えの設定がすでにあります。何も変えていません。',
+                onAction: goHomeReplace
+              })
+            );
+            window.scrollTo(0, 0);
+          }
+          return;
+        }
+        state.backupSummary = await loadBackupSummary().catch(() => state.backupSummary);
+        if (backupSync) {
+          void backupSync.syncNow({ reason: 'key-added', allowAfterStop: true }).catch(() => {});
+        }
+        renderBackupReady();
+      } catch (error) {
+        if (seq !== backupFlowSeq) return;
+        confirmView.setBusy(false);
+        confirmView.setError(formatDbError(error));
+      }
+    }
+  });
+  renderNode(confirmView.root);
+  window.scrollTo(0, 0);
 }
 
 function navigateWithState(route, { replace = false } = {}) {
@@ -524,6 +790,7 @@ function renderRoute(route) {
   if (route.name === 'home') {
     renderHome();
     window.scrollTo(0, 0);
+    void refreshBackupSummaryAndHome();
   } else if (route.name === 'write') {
     renderWrite(route.date);
     window.scrollTo(0, 0);
@@ -537,12 +804,40 @@ function renderRoute(route) {
   } else {
     renderHome();
     window.scrollTo(0, 0);
+    void refreshBackupSummaryAndHome();
   }
 }
 
-function handleLocationChange() {
+function handleLocationChange(event) {
+  if (!appInitialized) return;
   const nextRoute = parseHash(window.location.hash);
-  if (buildHash(state.currentRoute) === buildHash(nextRoute)) {
+
+  if (state.currentRoute.name === 'in-app-browser') {
+    renderInAppBrowser(nextRoute.name === 'backup-key' && nextRoute.valid ? nextRoute.key : '');
+    return;
+  }
+
+  if (event && event.type === 'hashchange' && suppressPairedHashChange && nextRoute.name === 'home') {
+    suppressPairedHashChange = false;
+    return;
+  }
+
+  if (nextRoute.name === 'backup-key') {
+    if (event && event.type === 'popstate') {
+      suppressPairedHashChange = true;
+      window.setTimeout(() => {
+        suppressPairedHashChange = false;
+      }, 0);
+    }
+    scrubKeyFromLocation();
+    void openBackupKeyFlow(nextRoute);
+    return;
+  }
+
+  if (
+    state.currentRoute.name === nextRoute.name &&
+    buildHash(state.currentRoute) === buildHash(nextRoute)
+  ) {
     return;
   }
   renderRoute(nextRoute);
@@ -563,16 +858,36 @@ function handleLeaveLifecycle() {
 }
 
 async function refreshNonWriteView() {
-  if (!appInitialized || state.currentRoute.name === 'write' || writeSession) return;
+  if (
+    !appInitialized ||
+    state.currentRoute.name === 'write' ||
+    state.currentRoute.name === 'backup' ||
+    state.currentRoute.name === 'in-app-browser' ||
+    writeSession
+  ) {
+    return;
+  }
   const seq = ++refreshSeq;
   const protectedBeforeLoad = saveCoordinator.getProtectedDates();
   let data;
+  let summary;
   try {
-    data = await loadAll();
+    [data, summary] = await Promise.all([
+      loadAll(),
+      loadBackupSummary().catch(() => state.backupSummary)
+    ]);
   } catch {
     return;
   }
-  if (seq !== refreshSeq || state.currentRoute.name === 'write' || writeSession) return;
+  if (
+    seq !== refreshSeq ||
+    state.currentRoute.name === 'write' ||
+    state.currentRoute.name === 'backup' ||
+    state.currentRoute.name === 'in-app-browser' ||
+    writeSession
+  ) {
+    return;
+  }
 
   state.entries = mergeReloadedEntries(
     state.entries,
@@ -581,6 +896,7 @@ async function refreshNonWriteView() {
   );
   state.photos = mergeReloadedEntries(state.photos, data.photos);
   state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+  state.backupSummary = summary;
   applyFontSize(state.settings.fontSize);
 
   const scrollX = window.scrollX;
@@ -599,19 +915,47 @@ async function refreshNonWriteView() {
 }
 
 async function startApp() {
+  const initialRoute = parseHash(window.location.hash);
+  const inAppUa = isInAppBrowser(navigator.userAgent, { isStandalone: isStandaloneMode() });
+  if (initialRoute.name === 'backup-key' && !inAppUa) {
+    scrubKeyFromLocation();
+  }
+
   try {
-    const data = await loadAll();
+    const [data, summary] = await Promise.all([
+      loadAll(),
+      loadBackupSummary().catch(() => state.backupSummary)
+    ]);
     state.entries = data.entries;
     state.photos = data.photos;
     state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    state.backupSummary = summary;
     applyFontSize(state.settings.fontSize);
     appInitialized = true;
 
-    const initialRoute = parseHash(window.location.hash);
-    if (!window.location.hash) {
-      window.history.replaceState({ fromApp: true, route: initialRoute }, '', buildHash(initialRoute));
+    if (
+      shouldShowInAppBrowserPrompt({
+        userAgent: navigator.userAgent,
+        isStandalone: isStandaloneMode(),
+        entries: state.entries,
+        photos: state.photos
+      })
+    ) {
+      const key = initialRoute.name === 'backup-key' && initialRoute.valid ? initialRoute.key : '';
+      renderInAppBrowser(key);
+      return;
     }
-    renderRoute(initialRoute);
+
+    if (initialRoute.name === 'backup-key') {
+      scrubKeyFromLocation();
+      await openBackupKeyFlow(initialRoute);
+    } else {
+      if (!window.location.hash) {
+        window.history.replaceState({ fromApp: true, route: initialRoute }, '', buildHash(initialRoute));
+      }
+      renderRoute(initialRoute);
+    }
+
     if (backupSync) {
       void backupSync.syncNow({ reason: 'startup', allowAfterStop: true }).catch(() => {});
     }

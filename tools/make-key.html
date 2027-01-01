@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'self'">
+  <meta name="theme-color" content="#B03A6B">
+  <title>鍵を作る（管理用・公開しない）</title>
+  <link rel="stylesheet" href="../css/app.css">
+</head>
+<body>
+  <main class="app screen">
+    <h1 class="page-title">鍵を作る（管理用・公開しない）</h1>
+    <p class="helper-note">PC の確認用サーバー（127.0.0.1）でだけ開く道具です。画面を閉じると作った値は消えます。</p>
+
+    <div id="host-warning" class="alert-box" role="alert" hidden>
+      <p>この画面は 127.0.0.1 または localhost で開いてください。</p>
+    </div>
+
+    <div id="tool-body" class="screen">
+      <section class="tool-section" aria-labelledby="section-create-title">
+        <h2 id="section-create-title" class="tool-heading">新しく鍵を作る</h2>
+        <div class="tool-field">
+          <label class="tool-label" for="app-url">アプリの公開 URL</label>
+          <input
+            id="app-url"
+            class="tool-input"
+            type="url"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="https://example.github.io/diary-simple/"
+          >
+        </div>
+        <button id="btn-generate" type="button" class="btn btn-primary">鍵を作る</button>
+        <div id="generate-error" class="alert-box" role="alert" hidden>
+          <p id="generate-error-text"></p>
+        </div>
+
+        <div id="generate-result" class="screen" hidden>
+          <div class="tool-field">
+            <label class="tool-label" for="out-link">① 使う人に送るリンク</label>
+            <textarea id="out-link" class="tool-output" rows="3" readonly></textarea>
+            <button id="btn-copy-link" type="button" class="btn btn-secondary">①のリンクをコピー</button>
+            <p id="copy-link-feedback" class="copy-feedback" aria-live="polite"></p>
+          </div>
+          <div class="tool-field">
+            <label class="tool-label" for="out-registered">② サーバーの REGISTERED に入れる値（space:hash）</label>
+            <textarea id="out-registered" class="tool-output" rows="3" readonly></textarea>
+            <button id="btn-copy-registered" type="button" class="btn btn-secondary">②の値をコピー</button>
+            <p id="copy-registered-feedback" class="copy-feedback" aria-live="polite"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="tool-section" aria-labelledby="section-rederive-title">
+        <h2 id="section-rederive-title" class="tool-heading">前に作ったリンクから②を出し直す</h2>
+        <div class="tool-field">
+          <label class="tool-label" for="existing-link">前に作ったリンク</label>
+          <textarea
+            id="existing-link"
+            class="tool-output"
+            rows="3"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="https://example.github.io/diary-simple/?openExternalBrowser=1#/k/..."
+          ></textarea>
+        </div>
+        <button id="btn-rederive" type="button" class="btn btn-secondary">②を出し直す</button>
+        <div id="rederive-error" class="alert-box" role="alert" hidden>
+          <p id="rederive-error-text"></p>
+        </div>
+        <div id="rederive-result" class="tool-field" hidden>
+          <label class="tool-label" for="out-rederived">② サーバーの REGISTERED に入れる値（space:hash）</label>
+          <textarea id="out-rederived" class="tool-output" rows="3" readonly></textarea>
+          <button id="btn-copy-rederived" type="button" class="btn btn-secondary">②の値をコピー</button>
+          <p id="copy-rederived-feedback" class="copy-feedback" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section class="tool-section" aria-labelledby="section-notes-title">
+        <h2 id="section-notes-title" class="tool-heading">大事な注意</h2>
+        <ol class="tool-notes">
+          <li>リンクはパスワード管理アプリに保管する（画面を閉じれば消える）</li>
+          <li>このリンクを自分のスマホや PC で開かない（自分の日記が混ざる）</li>
+          <li>②（REGISTERED の値）だけでは日記を読めない</li>
+        </ol>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="./make-key.js"></script>
+</body>
+</html>

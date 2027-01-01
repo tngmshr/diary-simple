@@ -699,6 +699,48 @@ test('戻す: 新旧比較・同時刻・外した写真・壊れた1件・中�
   );
 });
 
+test('戻す: 写真の枚数は見える写真だけを1枚ずつ数え、本体の無い写真は戻せなかった分に入れる', async () => {
+  const masterKey = generateMasterKey();
+  const keys = await deriveBackupKeys(masterKey);
+  const bucket = createMemoryR2Bucket();
+  const realFetch = await createWorkerFetch(bucket, masterKey);
+  const createdAt = '2027-01-01T08:00:00.000Z';
+  const put = async (kind, id, removedAt = null) => {
+    const meta = { kind, id, date: '2027-01-01', mime: 'image/jpeg', width: 10, height: 8, createdAt };
+    if (kind === 'photometa') {
+      meta.removedAt = removedAt;
+    }
+    const { name, body } = await encryptRecord(keys, {
+      meta,
+      binary: kind === 'photo' ? new Uint8Array([1, 2, 3]) : null,
+      versionMs: Date.parse(removedAt ?? createdAt)
+    });
+    await bucket.put(`${keys.space}/${name}`, body);
+  };
+
+  // 見える写真（本体＋情報）、外した写真（本体＋情報2つ）、情報だけの写真
+  await put('photo', 'visible');
+  await put('photometa', 'visible');
+  await put('photo', 'removed');
+  await put('photometa', 'removed');
+  await put('photometa', 'removed', '2027-01-01T11:00:00.000Z');
+  await put('photometa', 'no-body');
+
+  const store = createMemoryDiaryStore(masterKey);
+  const sync = createBackupSync({
+    endpoint: 'http://127.0.0.1:5873/backup-api',
+    store,
+    fetch: async (url, init) => realFetch(url.replace('/backup-api', ''), init)
+  });
+  const result = await sync.restoreAll();
+  sync.dispose();
+
+  assert.equal(result.restoredPhotos, 1);
+  assert.equal(result.failedCount, 1);
+  assert.equal(store.photos.has('visible'), true);
+  assert.equal(store.photos.get('removed').removedAt, '2027-01-01T11:00:00.000Z');
+});
+
 test('送信中に保存と送信の依頼が来たら、終わった直後に新しい文も送る', async () => {
   const masterKey = generateMasterKey();
   const bucket = createMemoryR2Bucket();

@@ -95,7 +95,8 @@ export function createBackupSync({
   now = () => Date.now(),
   setTimeout: setTimeoutImpl = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimeout: clearTimeoutImpl = id => globalThis.clearTimeout(id),
-  isOnline = () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false)
+  isOnline = () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+  onSyncComplete = null
 } = {}) {
   const baseUrl = normalizeEndpoint(endpoint);
 
@@ -356,6 +357,16 @@ export function createBackupSync({
     } else {
       consecutiveFailures = 0;
       clearRetryTimer();
+      if (sentCount > 0 && typeof store.recordBackupSuccess === 'function') {
+        try {
+          const remaining = await store.listOutbox();
+          if (Array.isArray(remaining) && remaining.length === 0) {
+            await store.recordBackupSuccess(new Date(now()).toISOString());
+          }
+        } catch {
+          // 状態の記録に失敗しても送信結果には影響させない。
+        }
+      }
     }
 
     return {
@@ -426,6 +437,13 @@ export function createBackupSync({
       rerunRequested = false;
       const next = await runSync();
       result = { ...next, sentCount: result.sentCount + next.sentCount };
+    }
+    if (typeof onSyncComplete === 'function') {
+      try {
+        onSyncComplete(result);
+      } catch {
+        // 画面側の更新失敗で同期処理自体は壊さない。
+      }
     }
     return result;
   }
@@ -580,7 +598,11 @@ export function createBackupSync({
 
     const pendingPhotoMetaById = new Map();
     let restoredEntries = 0;
-    let restoredPhotos = 0;
+    // 写真は「情報」と「本体」の2つで1枚。外した写真は画面に出ないので枚数に入れない。
+    const restoredPhotoRemoved = new Map();
+    const notePhotoRestored = (id, removedAt) => {
+      restoredPhotoRemoved.set(id, Boolean(restoredPhotoRemoved.get(id)) || removedAt != null);
+    };
 
     for (const versions of targets) {
       const decrypted = await fetchNewestReadable(versions);
@@ -614,7 +636,7 @@ export function createBackupSync({
           if (result && result.needsBlob) {
             pendingPhotoMetaById.set(photoMeta.id, photoMeta);
           } else {
-            restoredPhotos += 1;
+            notePhotoRestored(photoMeta.id, photoMeta.removedAt);
           }
         } else if (meta.kind === 'photo') {
           const pendingMeta = pendingPhotoMetaById.get(meta.id) || null;
@@ -629,7 +651,7 @@ export function createBackupSync({
             removedAt: mergeRemovedAtForPair(pendingMeta, meta)
           };
           await store.applyRestoredPhoto(photoMeta, binary);
-          restoredPhotos += 1;
+          notePhotoRestored(photoMeta.id, photoMeta.removedAt);
         } else {
           failedCount += 1;
         }
@@ -637,6 +659,10 @@ export function createBackupSync({
         failedCount += 1;
       }
     }
+
+    // 情報だけあって本体が無い写真も、戻せなかった分として知らせる。
+    failedCount = Math.max(failedCount, pendingPhotoMetaById.size);
+    const restoredPhotos = Array.from(restoredPhotoRemoved.values()).filter(removed => !removed).length;
 
     return {
       restoredEntries,

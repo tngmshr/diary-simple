@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'mainichi-diary-simple-shell-';
-const CACHE = `${CACHE_PREFIX}v4`;
+const CACHE = `${CACHE_PREFIX}v6`;
 const ASSETS = [
   './',
   './index.html',
@@ -48,9 +48,21 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  const toolsPrefix = new URL('./tools/', scope).pathname;
+  const backupApiPrefix = new URL('./backup-api', scope).pathname;
+  if (
+    url.pathname.startsWith(toolsPrefix) ||
+    url.pathname === backupApiPrefix ||
+    url.pathname.startsWith(`${backupApiPrefix}/`)
+  ) {
+    return;
+  }
+
   if (request.mode === 'navigate') {
     event.respondWith(
-      caches.match(new URL('./index.html', scope).href).then(cached => cached || fetch(request))
+      caches
+        .match(new URL('./index.html', scope).href, { ignoreSearch: true })
+        .then(cached => cached || fetch(request))
     );
     return;
   }

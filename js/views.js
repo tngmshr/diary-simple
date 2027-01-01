@@ -149,11 +149,28 @@ export function renderHomeView({
   todayKey,
   hasTodayEntry,
   fontSize,
+  backupStatus = null,
   onWriteToday,
   onReadList,
   onToggleFontSize
 }) {
   const isLarge = fontSize === 'large';
+  let backupStatusNode = null;
+  if (backupStatus && backupStatus.text) {
+    if (backupStatus.level === 'warning') {
+      backupStatusNode = el(
+        'div',
+        { className: 'alert-box backup-status-warning', role: 'alert' },
+        el('p', { textContent: backupStatus.text })
+      );
+    } else {
+      backupStatusNode = el('p', {
+        className: 'backup-status-line',
+        textContent: backupStatus.text
+      });
+    }
+  }
+
   return el(
     'main',
     { className: 'screen' },
@@ -194,7 +211,8 @@ export function renderHomeView({
         className: 'btn btn-subtle',
         textContent: '文字の大きさを変える',
         onClick: onToggleFontSize
-      })
+      }),
+      backupStatusNode
     )
   );
 }
@@ -613,4 +631,267 @@ export function renderReadView({
       ...navButtons
     )
   );
+}
+
+export function renderInAppBrowserView({ chromeUrl = '' } = {}) {
+  return el(
+    'main',
+    { className: 'screen' },
+    el('h1', { className: 'page-title', textContent: 'Chrome で開いてください' }),
+    chromeUrl
+      ? el('a', {
+          className: 'btn btn-primary',
+          href: chromeUrl,
+          textContent: 'Chrome で開く'
+        })
+      : null,
+    el(
+      'div',
+      { className: 'info-panel' },
+      el('p', {
+        textContent: '開かないときは、画面の右上か右下の「︙」を押して、「ほかのアプリで開く」「ブラウザで開く」を選んでください。'
+      })
+    )
+  );
+}
+
+export function renderBackupMessageView({
+  title = '日記の控え',
+  message,
+  isError = false,
+  buttonText = 'はじめの画面へ',
+  onAction
+}) {
+  return el(
+    'main',
+    { className: 'screen' },
+    el('h1', { className: 'page-title', textContent: title }),
+    el(
+      'div',
+      isError ? { className: 'alert-box', role: 'alert' } : { className: 'info-panel' },
+      el('p', { textContent: message })
+    ),
+    el('button', {
+      type: 'button',
+      className: 'btn btn-primary',
+      textContent: buttonText,
+      onClick: onAction
+    })
+  );
+}
+
+export function renderBackupConfirmView({ onBack, onAccept, onDecline }) {
+  const errorText = el('p', { textContent: '' });
+  const errorBox = el(
+    'div',
+    { className: 'alert-box', role: 'alert', hidden: true },
+    errorText
+  );
+
+  const acceptButton = el('button', {
+    type: 'button',
+    className: 'btn btn-primary',
+    textContent: '預ける',
+    onClick: onAccept
+  });
+
+  const declineButton = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary',
+    textContent: '今はしない',
+    onClick: onDecline
+  });
+
+  function setBusy(busy) {
+    const disabled = Boolean(busy);
+    acceptButton.disabled = disabled;
+    declineButton.disabled = disabled;
+    acceptButton.textContent = disabled ? '設定しています…' : '預ける';
+  }
+
+  function setError(message) {
+    if (!message) {
+      errorText.textContent = '';
+      errorBox.hidden = true;
+      return;
+    }
+    errorText.textContent = message;
+    errorBox.hidden = false;
+  }
+
+  const root = el(
+    'main',
+    { className: 'screen' },
+    renderTopBar(onBack),
+    el('h1', { className: 'page-title', textContent: '日記の控えを預けます' }),
+    el(
+      'div',
+      { className: 'info-panel' },
+      el('p', {
+        textContent: 'スマホが壊れても日記を戻せるように、控えをネットに預けます。控えは暗号にしてから送ります。この鍵を持っている家族は、控えを開いて読むことができます。'
+      })
+    ),
+    errorBox,
+    el('div', { className: 'button-stack' }, acceptButton, declineButton)
+  );
+
+  return { root, setBusy, setError };
+}
+
+export function renderBackupReadyView({ isEmptyDevice = false, onBack, onWrite, onRestore }) {
+  const restoreButton = el('button', {
+    type: 'button',
+    className: isEmptyDevice ? 'btn btn-primary' : 'btn btn-secondary',
+    textContent: '前の日記を戻す',
+    onClick: onRestore
+  });
+
+  const writeButton = el('button', {
+    type: 'button',
+    className: isEmptyDevice ? 'btn btn-secondary' : 'btn btn-primary',
+    textContent: '日記を書く',
+    onClick: onWrite
+  });
+
+  return el(
+    'main',
+    { className: 'screen' },
+    renderTopBar(onBack),
+    el('h1', { className: 'page-title', textContent: '控えの設定ができています' }),
+    el(
+      'div',
+      { className: 'button-stack' },
+      isEmptyDevice ? restoreButton : writeButton,
+      isEmptyDevice ? writeButton : restoreButton
+    )
+  );
+}
+
+export function renderBackupRestoreView({ onBack, onStartRestore, onGoHome }) {
+  const topBar = renderTopBar(onBack);
+  const contentArea = el('div', { className: 'screen' });
+
+  function clearContent() {
+    while (contentArea.firstChild) {
+      contentArea.removeChild(contentArea.firstChild);
+    }
+  }
+
+  function setPhase(phase, payload = {}) {
+    clearContent();
+
+    if (phase === 'running') {
+      topBar.hidden = true;
+      contentArea.appendChild(
+        el(
+          'div',
+          { className: 'info-panel', 'aria-live': 'polite' },
+          el('p', { textContent: '戻しています。このままお待ちください。' })
+        )
+      );
+      contentArea.appendChild(
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          textContent: '戻しています…',
+          disabled: true
+        })
+      );
+      return;
+    }
+
+    topBar.hidden = false;
+
+    if (phase === 'done') {
+      const notes = Array.isArray(payload.notes) ? payload.notes : [];
+      contentArea.appendChild(
+        el(
+          'div',
+          { className: 'info-panel', 'aria-live': 'polite' },
+          el('p', { textContent: payload.headline || '' }),
+          ...notes.map(note => el('p', { textContent: note }))
+        )
+      );
+      contentArea.appendChild(
+        el(
+          'div',
+          { className: 'button-stack' },
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary',
+            textContent: 'はじめの画面へ',
+            onClick: onGoHome
+          }),
+          payload.hasFailures
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary',
+                textContent: 'もう一度試す',
+                onClick: onStartRestore
+              })
+            : null
+        )
+      );
+      return;
+    }
+
+    if (phase === 'error') {
+      contentArea.appendChild(
+        el(
+          'div',
+          { className: 'alert-box', role: 'alert' },
+          el('p', {
+            textContent: payload.message || '通信ができず、控えを戻せませんでした。今ある日記は消えていません。電波の良いところで、もう一度お試しください。'
+          })
+        )
+      );
+      contentArea.appendChild(
+        el(
+          'div',
+          { className: 'button-stack' },
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary',
+            textContent: 'もう一度試す',
+            onClick: onStartRestore
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary',
+            textContent: 'はじめの画面へ',
+            onClick: onGoHome
+          })
+        )
+      );
+      return;
+    }
+
+    contentArea.appendChild(
+      el(
+        'div',
+        { className: 'info-panel' },
+        el('p', { textContent: 'ネットの控えから日記を戻します。今ある日記は消えません。' })
+      )
+    );
+    contentArea.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        textContent: '戻す',
+        onClick: onStartRestore
+      })
+    );
+  }
+
+  setPhase('confirm');
+
+  const root = el(
+    'main',
+    { className: 'screen' },
+    topBar,
+    el('h1', { className: 'page-title', textContent: '前の日記を戻す' }),
+    contentArea
+  );
+
+  return { root, setPhase };
 }
