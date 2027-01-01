@@ -362,9 +362,9 @@ test('make-key: 出力する space:hash が worker の認証を通り、安全�
   assert.equal(resolveSafeFilePath(repoRoot, '/tools/make-key.js').status, 200);
 });
 
-test('sw.js: 版番号が v6 で tools/ を含めず、検索部分つきの画面読み込みに控えの index.html を返す', async () => {
+test('sw.js: 版番号が v7 で tools/ を含めず、検索部分つきの画面読み込みに控えの index.html を返す', async () => {
   const swSource = await readFile(resolve(repoRoot, 'sw.js'), 'utf8');
-  assert.match(swSource, /const CACHE = `\$\{CACHE_PREFIX\}v6`;/);
+  assert.match(swSource, /const CACHE = `\$\{CACHE_PREFIX\}v7`;/);
   assert.equal(swSource.includes('make-key'), false);
 
   const listeners = new Map();

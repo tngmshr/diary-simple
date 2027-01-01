@@ -226,6 +226,10 @@ test('config.js と db.js の基本構成（DB_VERSION=2・outbox・settings分�
   assert.equal(resolveBackupEndpoint('127.0.0.1'), '/backup-api');
   assert.equal(resolveBackupEndpoint('example.github.io'), '');
   assert.equal(resolveBackupEndpoint(''), '');
+  assert.equal(
+    resolveBackupEndpoint('tngmshr.github.io'),
+    'https://mainichi-diary-backup.tngmshr.workers.dev'
+  );
 
   assert.equal(DB_VERSION, 2);
   assert.ok(STORE_NAMES.includes('outbox'));
