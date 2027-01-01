@@ -1,5 +1,6 @@
 export const MAX_OBJECT_BYTES = 6 * 1024 * 1024;
-export const MAX_SPACE_BYTES = 4 * 1024 * 1024 * 1024;
+// 無料プランは1つの置き場が 1GB（10億バイト）まで。表の管理分を見込んで手前で止める
+export const MAX_SPACE_BYTES = 900 * 1000 * 1000;
 
 const SPACE_RE = /^[0-9a-f]{32}$/;
 const NAME_RE = /^[0-9a-f]{32}\.\d{13}\.[0-9a-f]{16}$/;
@@ -290,6 +291,9 @@ export async function handleBackupRequest(request, env = {}) {
 
   if (putResult === null) {
     return textResponse(200, 'OK', allowedOrigin, { includeOrigin });
+  }
+  if (putResult && putResult.full) {
+    return textResponse(507, 'Insufficient Storage', allowedOrigin, { includeOrigin });
   }
   return textResponse(201, 'Created', allowedOrigin, { includeOrigin });
 }

@@ -52,7 +52,7 @@ test('worker: 合言葉違い・未登録・ヘッダー無しを同じ 401 で�
   assert.equal(new Set(bodies).size, 1, '401 の文面は理由を分けない');
 });
 
-test('worker: 大きすぎ（6MB超・Content-Length偽装含む）と合計超過（4GB超）を断る', async () => {
+test('worker: 大きすぎ（6MB超・Content-Length偽装含む）と合計の上限超過を断る', async () => {
   const { keys, env } = await makeEnv();
   const oversized = new Uint8Array(MAX_OBJECT_BYTES + 1);
 
@@ -88,7 +88,7 @@ test('worker: 大きすぎ（6MB超・Content-Length偽装含む）と合計超�
   );
   assert.equal(resSpoofed.status, 413);
 
-  // 合計 4GB 超過は 507
+  // 合計の上限超過は 507
   const almostFullBucket = {
     async head() {
       return null;

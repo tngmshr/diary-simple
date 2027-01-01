@@ -80,10 +80,11 @@
 - 名前は `<HMAC(種類:id) の16進32文字>.<版の時刻ミリ秒 13桁>.<HMAC(平文) の16進16文字>`。同じ内容なら同じ名前になり、二重送信しても増えない。
 - 中身は 1バイトの形式番号（1）＋12バイトの IV（毎回新しい乱数）＋暗号文。AAD は `形式番号|space|名前`。平文は JSON の長さ（4バイト）＋JSON（kind, id を含む）＋画像のバイト列。
 
-### サーバー（worker/src/index.js、Cloudflare Worker＋R2）
+### サーバー（worker/src/entry.js・index.js・sqlite-store.js、Cloudflare Worker＋Durable Objects SQLite）
 - `PUT /v1/<space>/<名前>`、`GET /v1/<space>`（一覧。cursor で続き）、`GET /v1/<space>/<名前>` だけ。ほかは 404 / 405。
 - 登録済みの space と token の SHA-256 の組（環境変数 REGISTERED、`space:hash` をコンマ区切り）だけを受け付ける。違えば理由を分けず 401。比較は時間差の出ない方法で行う。
-- PUT は「まだ無いときだけ書く」条件つき。すでにあれば 200、新規は 201。1件 6MB、置き場ごとに合計 4GB まで（超えたら 507）。実際の本文の大きさで確かめ、Content-Length だけを信じない。
+- 控えは space ごとの Durable Object（SQLite 保存）に置き、一覧用の表と本文の表に分ける。消す・上書きする SQL は持たない。
+- PUT は「まだ無いときだけ書く」条件つき（1つのトランザクション内で確認と書き込み）。すでにあれば 200、新規は 201。1件 6MB、置き場ごとに合計 900MB まで（無料プランの 1GB の手前）（超えたら 507）。実際の本文の大きさで確かめ、Content-Length だけを信じない。
 - CORS は環境変数 ALLOWED_ORIGIN の1つだけ。URL・合言葉・中身をログに出さない。
 
 ### 端末側
