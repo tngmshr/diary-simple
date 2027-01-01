@@ -1,5 +1,9 @@
 # 毎日日記（かんたん版）
 
+## アプリを使う
+
+https://tngmshr.github.io/diary-simple/
+
 大きな文字と大きなボタンで使える、シンプルな日記の Web アプリ（PWA）です。  
 外部ライブラリや外部通信を使わず、素の HTML / CSS / JavaScript（ES modules）で作成しています。
 
