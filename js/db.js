@@ -1,6 +1,15 @@
-import { DB_NAME, DB_VERSION, DEFAULT_SETTINGS, createSaveQueue } from './core.js';
+import {
+  DB_NAME,
+  DB_VERSION,
+  DEFAULT_SETTINGS,
+  computeEntryRestorePlan,
+  computePhotoMetaMerge,
+  createSaveQueue,
+  isRecordSameVersion,
+  makeOutboxId
+} from './core.js';
 
-const STORES = ['entries', 'photos', 'versions', 'settings'];
+const STORES = ['entries', 'photos', 'versions', 'settings', 'outbox'];
 let opening;
 let persistRequested = false;
 
@@ -43,6 +52,9 @@ export function openDB() {
         }
         if (!db.objectStoreNames.contains('settings')) {
           db.createObjectStore('settings', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('outbox')) {
+          db.createObjectStore('outbox', { keyPath: 'id' });
         }
       };
 
@@ -149,26 +161,42 @@ export async function loadAll() {
 
 export function saveEntry(entry, versionSnapshot = null) {
   return saveQueue.enqueue(() =>
-    runTransaction(['entries', 'versions'], tx => {
+    runTransaction(['entries', 'versions', 'outbox'], tx => {
       tx.objectStore('entries').put(entry);
       if (versionSnapshot) {
         tx.objectStore('versions').put(versionSnapshot);
       }
+      tx.objectStore('outbox').put({
+        id: makeOutboxId('entry', entry.id),
+        kind: 'entry',
+        targetId: entry.id
+      });
     })
   );
 }
 
 export function addPhoto(photo) {
   return saveQueue.enqueue(() =>
-    runTransaction(['photos'], tx => {
+    runTransaction(['photos', 'outbox'], tx => {
       tx.objectStore('photos').put(photo);
+      const outbox = tx.objectStore('outbox');
+      outbox.put({
+        id: makeOutboxId('photo', photo.id),
+        kind: 'photo',
+        targetId: photo.id
+      });
+      outbox.put({
+        id: makeOutboxId('photometa', photo.id),
+        kind: 'photometa',
+        targetId: photo.id
+      });
     })
   );
 }
 
 export function markPhotoRemoved(photoId, removedAt = new Date().toISOString()) {
   return saveQueue.enqueue(() =>
-    runTransaction(['photos'], (tx, setResult) => {
+    runTransaction(['photos', 'outbox'], (tx, setResult) => {
       const store = tx.objectStore('photos');
       const request = store.get(photoId);
       request.onsuccess = () => {
@@ -179,6 +207,11 @@ export function markPhotoRemoved(photoId, removedAt = new Date().toISOString()) 
         }
         const updated = { ...current, removedAt };
         store.put(updated);
+        tx.objectStore('outbox').put({
+          id: makeOutboxId('photometa', photoId),
+          kind: 'photometa',
+          targetId: photoId
+        });
         setResult(updated);
       };
     })
@@ -191,6 +224,235 @@ export function saveSettings(value) {
       tx.objectStore('settings').put({ id: 'preferences', value });
     })
   );
+}
+
+export async function loadBackupSettings() {
+  return runTransaction(['settings'], (tx, setResult) => {
+    const request = tx.objectStore('settings').get('backup');
+    request.onsuccess = () => {
+      const record = request.result;
+      setResult(record && record.value ? record.value : null);
+    };
+  }, 'readonly');
+}
+
+export async function getBackupKey() {
+  const settings = await loadBackupSettings();
+  return settings && typeof settings.key === 'string' && settings.key.length > 0
+    ? settings.key
+    : null;
+}
+
+export function saveBackupKeyIfEmpty(key, nowIso = new Date().toISOString()) {
+  return saveQueue.enqueue(() =>
+    runTransaction(['settings', 'entries', 'photos', 'outbox'], (tx, setResult) => {
+      const settingsStore = tx.objectStore('settings');
+      const outboxStore = tx.objectStore('outbox');
+      const getReq = settingsStore.get('backup');
+
+      getReq.onsuccess = () => {
+        const existing = getReq.result;
+        if (existing && existing.value && typeof existing.value.key === 'string' && existing.value.key.length > 0) {
+          setResult({ saved: false });
+          return;
+        }
+
+        settingsStore.put({
+          id: 'backup',
+          value: { key, createdAt: nowIso }
+        });
+
+        const entriesReq = tx.objectStore('entries').getAll();
+        entriesReq.onsuccess = () => {
+          const entries = entriesReq.result || [];
+          for (const entry of entries) {
+            if (!entry || !entry.id) continue;
+            outboxStore.put({
+              id: makeOutboxId('entry', entry.id),
+              kind: 'entry',
+              targetId: entry.id
+            });
+          }
+        };
+
+        const photosReq = tx.objectStore('photos').getAll();
+        photosReq.onsuccess = () => {
+          const photos = photosReq.result || [];
+          for (const photo of photos) {
+            if (!photo || !photo.id) continue;
+            outboxStore.put({
+              id: makeOutboxId('photo', photo.id),
+              kind: 'photo',
+              targetId: photo.id
+            });
+            outboxStore.put({
+              id: makeOutboxId('photometa', photo.id),
+              kind: 'photometa',
+              targetId: photo.id
+            });
+          }
+        };
+
+        setResult({ saved: true });
+      };
+    })
+  );
+}
+
+export function listOutbox() {
+  return runTransaction(['outbox'], (tx, setResult) => {
+    const request = tx.objectStore('outbox').getAll();
+    request.onsuccess = () => {
+      setResult(request.result || []);
+    };
+  }, 'readonly');
+}
+
+export function getEntryForBackup(id) {
+  return runTransaction(['entries'], (tx, setResult) => {
+    const request = tx.objectStore('entries').get(id);
+    request.onsuccess = () => {
+      setResult(request.result || null);
+    };
+  }, 'readonly');
+}
+
+export function getPhotoForBackup(id) {
+  return runTransaction(['photos'], (tx, setResult) => {
+    const request = tx.objectStore('photos').get(id);
+    request.onsuccess = () => {
+      setResult(request.result || null);
+    };
+  }, 'readonly');
+}
+
+export function clearOutboxIfUnchanged(item, sentSnapshot) {
+  const storeName = item && item.kind === 'entry' ? 'entries' : 'photos';
+  return saveQueue.enqueue(() =>
+    runTransaction([storeName, 'outbox'], (tx, setResult) => {
+      const request = tx.objectStore(storeName).get(item.targetId);
+      request.onsuccess = () => {
+        const current = request.result || null;
+        if (isRecordSameVersion(item.kind, current, sentSnapshot)) {
+          tx.objectStore('outbox').delete(item.id);
+          setResult(true);
+        } else {
+          setResult(false);
+        }
+      };
+    })
+  );
+}
+
+export function applyRestoredEntry(remoteEntry) {
+  return saveQueue.enqueue(() =>
+    runTransaction(['entries', 'versions'], (tx, setResult) => {
+      const entriesStore = tx.objectStore('entries');
+      const versionsStore = tx.objectStore('versions');
+      const entryReq = entriesStore.get(remoteEntry.id);
+
+      entryReq.onsuccess = () => {
+        const localEntry = entryReq.result || null;
+        const versionsReq = versionsStore.index('date').getAll(remoteEntry.id);
+        versionsReq.onsuccess = () => {
+          const existingVersions = versionsReq.result || [];
+          const plan = computeEntryRestorePlan(localEntry, remoteEntry, existingVersions);
+          if (plan.entryToPut) {
+            entriesStore.put(plan.entryToPut);
+          }
+          if (plan.versionToPut) {
+            versionsStore.put(plan.versionToPut);
+          }
+          setResult({
+            applied: Boolean(plan.entryToPut || plan.versionToPut),
+            winner: plan.winner
+          });
+        };
+      };
+    })
+  );
+}
+
+export function applyRestoredPhotoMeta(remoteMeta) {
+  return saveQueue.enqueue(() =>
+    runTransaction(['photos'], (tx, setResult) => {
+      const store = tx.objectStore('photos');
+      const req = store.get(remoteMeta.id);
+      req.onsuccess = () => {
+        const localPhoto = req.result || null;
+        if (!localPhoto) {
+          setResult({ applied: false, needsBlob: true });
+          return;
+        }
+        const merged = computePhotoMetaMerge(localPhoto, remoteMeta);
+        if (merged.changed) {
+          store.put(merged.photo);
+          setResult({ applied: true, needsBlob: false });
+        } else {
+          setResult({ applied: false, needsBlob: false });
+        }
+      };
+    })
+  );
+}
+
+function toStoredPhotoBlob(binaryOrBlob, mime) {
+  if (typeof Blob !== 'undefined' && binaryOrBlob instanceof Blob) {
+    return binaryOrBlob;
+  }
+  if (typeof Blob !== 'undefined') {
+    return new Blob([binaryOrBlob], { type: mime || 'image/jpeg' });
+  }
+  return binaryOrBlob;
+}
+
+export function applyRestoredPhoto(remoteMeta, binaryOrBlob) {
+  return saveQueue.enqueue(() =>
+    runTransaction(['photos'], (tx, setResult) => {
+      const store = tx.objectStore('photos');
+      const req = store.get(remoteMeta.id);
+      req.onsuccess = () => {
+        const localPhoto = req.result || null;
+        if (localPhoto) {
+          const merged = computePhotoMetaMerge(localPhoto, remoteMeta);
+          if (merged.changed) {
+            store.put(merged.photo);
+            setResult({ applied: true, created: false });
+          } else {
+            setResult({ applied: false, created: false });
+          }
+          return;
+        }
+
+        const photo = {
+          id: remoteMeta.id,
+          date: remoteMeta.date,
+          mime: remoteMeta.mime || 'image/jpeg',
+          width: remoteMeta.width,
+          height: remoteMeta.height,
+          blob: toStoredPhotoBlob(binaryOrBlob, remoteMeta.mime),
+          createdAt: remoteMeta.createdAt,
+          removedAt: remoteMeta.removedAt ?? null
+        };
+        store.put(photo);
+        setResult({ applied: true, created: true });
+      };
+    })
+  );
+}
+
+export function createBackupStore() {
+  return {
+    getBackupKey,
+    saveBackupKeyIfEmpty,
+    listOutbox,
+    getEntry: getEntryForBackup,
+    getPhoto: getPhotoForBackup,
+    clearOutboxIfUnchanged,
+    applyRestoredEntry,
+    applyRestoredPhotoMeta,
+    applyRestoredPhoto
+  };
 }
 
 export function whenSavesIdle() {

@@ -1,5 +1,5 @@
 export const DB_NAME = 'mainichi-diary-simple';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const MAX_PHOTOS_PER_DAY = 10;
 export const LIST_PAGE_SIZE = 30;
 export const AUTOSAVE_DELAY_MS = 500;
@@ -616,4 +616,111 @@ export function buildHash(route) {
   if (route.name === 'done' && parseDateKey(route.date)) return `#/done/${route.date}`;
   if (route.name === 'read' && parseDateKey(route.date)) return `#/read/${route.date}`;
   return '#/';
+}
+
+export function makeOutboxId(kind, targetId) {
+  return `${kind}:${targetId}`;
+}
+
+export function isRecordSameVersion(kind, current, snapshot) {
+  if (!current || !snapshot) return false;
+  if (kind === 'entry') {
+    return (
+      current.updatedAt === snapshot.updatedAt &&
+      current.text === snapshot.text &&
+      current.createdAt === snapshot.createdAt
+    );
+  }
+  if (kind === 'photo') {
+    return current.id === snapshot.id;
+  }
+  if (kind === 'photometa') {
+    return (
+      (current.removedAt ?? null) === (snapshot.removedAt ?? null) &&
+      current.date === snapshot.date &&
+      current.createdAt === snapshot.createdAt &&
+      current.mime === snapshot.mime &&
+      current.width === snapshot.width &&
+      current.height === snapshot.height
+    );
+  }
+  return false;
+}
+
+export function computeEntryRestorePlan(
+  localEntry,
+  remoteEntry,
+  existingVersions = [],
+  { makeId = newId, now = () => new Date().toISOString() } = {}
+) {
+  if (!localEntry) {
+    return { entryToPut: remoteEntry, versionToPut: null, winner: 'remote' };
+  }
+
+  const localText = typeof localEntry.text === 'string' ? localEntry.text : '';
+  const remoteText = typeof remoteEntry.text === 'string' ? remoteEntry.text : '';
+  const localTime = Date.parse(localEntry.updatedAt || '') || 0;
+  const remoteTime = Date.parse(remoteEntry.updatedAt || '') || 0;
+
+  function maybeVersion(loserEntry, winnerText) {
+    if (!hasEntryText(loserEntry)) return null;
+    if (loserEntry.text === winnerText) return null;
+    if (existingVersions.some(item => item && item.text === loserEntry.text)) return null;
+    return {
+      id: makeId(),
+      date: loserEntry.id,
+      text: loserEntry.text,
+      savedAt: now()
+    };
+  }
+
+  if (remoteTime > localTime) {
+    return {
+      entryToPut: remoteEntry,
+      versionToPut: maybeVersion(localEntry, remoteText),
+      winner: 'remote'
+    };
+  }
+
+  if (localTime > remoteTime) {
+    return {
+      entryToPut: null,
+      versionToPut: maybeVersion(remoteEntry, localText),
+      winner: 'local'
+    };
+  }
+
+  if (localText === remoteText) {
+    return { entryToPut: null, versionToPut: null, winner: 'same' };
+  }
+
+  return {
+    entryToPut: null,
+    versionToPut: maybeVersion(remoteEntry, localText),
+    winner: 'local'
+  };
+}
+
+export function computePhotoMetaMerge(localPhoto, remoteMeta) {
+  const localRemoved = localPhoto && localPhoto.removedAt != null ? localPhoto.removedAt : null;
+  const remoteRemoved = remoteMeta && remoteMeta.removedAt != null ? remoteMeta.removedAt : null;
+
+  let mergedRemoved = localRemoved;
+  if (localRemoved !== null && remoteRemoved !== null) {
+    const localTime = Date.parse(localRemoved) || 0;
+    const remoteTime = Date.parse(remoteRemoved) || 0;
+    if (remoteTime < localTime || (remoteTime === localTime && String(remoteRemoved) < String(localRemoved))) {
+      mergedRemoved = remoteRemoved;
+    }
+  } else if (localRemoved === null && remoteRemoved !== null) {
+    mergedRemoved = remoteRemoved;
+  }
+
+  if (mergedRemoved === localRemoved) {
+    return { changed: false, photo: localPhoto };
+  }
+  return {
+    changed: true,
+    photo: { ...localPhoto, removedAt: mergedRemoved }
+  };
 }

@@ -1,0 +1,17 @@
+# 仮の設定値です。本番へ置く前に自分の環境の値へ書き換えてください。
+name = "mainichi-diary-backup-placeholder"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# 置き場（R2 バケット）の結び付け。実際のバケット名を作って指定する。
+[[r2_buckets]]
+binding = "BACKUP_BUCKET"
+bucket_name = "replace-with-your-r2-bucket-name"
+
+# 許可する配信元（1つだけ）。本物の公開 URL を入れる。
+[vars]
+ALLOWED_ORIGIN = "https://example.invalid"
+
+# REGISTERED（space:sha256hex をカンマ区切り）はここへ書かず、
+# 次のように secret として設定すること:
+#   wrangler secret put REGISTERED

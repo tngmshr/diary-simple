@@ -1,11 +1,14 @@
 const CACHE_PREFIX = 'mainichi-diary-simple-shell-';
-const CACHE = `${CACHE_PREFIX}v3`;
+const CACHE = `${CACHE_PREFIX}v4`;
 const ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/app.css',
   './js/app.js',
+  './js/backup-crypto.js',
+  './js/backup-sync.js',
+  './js/config.js',
   './js/core.js',
   './js/db.js',
   './js/photos.js',

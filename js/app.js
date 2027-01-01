@@ -18,12 +18,16 @@ import {
 } from './core.js';
 import {
   addPhoto,
+  createBackupStore,
   formatDbError,
   loadAll,
   markPhotoRemoved,
   saveEntry,
-  saveSettings
+  saveSettings,
+  whenSavesIdle
 } from './db.js';
+import { BACKUP_ENDPOINT } from './config.js';
+import { createBackupSync } from './backup-sync.js';
 import { createPhotoUrlPool, processPhotoFiles } from './photos.js';
 import { createSpeechController } from './speech.js';
 import {
@@ -53,10 +57,22 @@ let appInitialized = false;
 let refreshSeq = 0;
 let retryingFailedSaves = false;
 
+const backupSync = BACKUP_ENDPOINT
+  ? createBackupSync({ endpoint: BACKUP_ENDPOINT, store: createBackupStore() })
+  : null;
+
+async function saveEntryAndNotifyBackup(entry, versionSnapshot) {
+  const result = await saveEntry(entry, versionSnapshot);
+  if (backupSync) {
+    backupSync.notifySaved();
+  }
+  return result;
+}
+
 const saveCoordinator = createEntrySaveCoordinator({
   getEntry: getEntryByDate,
   upsertEntry: upsertEntryInMemory,
-  saveEntry,
+  saveEntry: saveEntryAndNotifyBackup,
   formatError: formatDbError,
   onFailedChange: () => syncUnsavedBanner()
 });
@@ -359,6 +375,9 @@ function renderWrite(date) {
 
       const result = await processPhotoFiles(files, targetDate, remainingSlots, async photo => {
         await addPhoto(photo);
+        if (backupSync) {
+          backupSync.notifySaved();
+        }
         upsertPhotoInMemory(photo);
         if (writeSession === session) {
           session.view.updatePhotos(getActivePhotosByDate(targetDate));
@@ -389,6 +408,9 @@ function renderWrite(date) {
       try {
         const updated = await markPhotoRemoved(photoId, new Date().toISOString());
         if (updated) {
+          if (backupSync) {
+            backupSync.notifySaved();
+          }
           upsertPhotoInMemory(updated);
         }
         if (writeSession === session) {
@@ -590,6 +612,9 @@ async function startApp() {
       window.history.replaceState({ fromApp: true, route: initialRoute }, '', buildHash(initialRoute));
     }
     renderRoute(initialRoute);
+    if (backupSync) {
+      void backupSync.syncNow({ reason: 'startup', allowAfterStop: true }).catch(() => {});
+    }
   } catch (error) {
     renderNode(
       renderFatalErrorView({
@@ -600,17 +625,32 @@ async function startApp() {
   }
 }
 
+function flushBackupOnLeave() {
+  if (!backupSync) return;
+  void whenSavesIdle()
+    .catch(() => {})
+    .then(() => backupSync.flushOnLeave())
+    .catch(() => {});
+}
+
 window.addEventListener('popstate', handleLocationChange);
 window.addEventListener('hashchange', handleLocationChange);
+window.addEventListener('online', () => {
+  if (backupSync) {
+    void backupSync.onOnline().catch(() => {});
+  }
+});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     handleLeaveLifecycle();
+    flushBackupOnLeave();
   } else if (document.visibilityState === 'visible') {
     void refreshNonWriteView();
   }
 });
 window.addEventListener('pagehide', event => {
   handleLeaveLifecycle();
+  flushBackupOnLeave();
   if (!event.persisted) {
     photoUrls.revokeAll();
   }
