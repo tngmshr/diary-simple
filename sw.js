@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'mainichi-diary-simple-shell-';
-const CACHE = `${CACHE_PREFIX}v1`;
+const CACHE = `${CACHE_PREFIX}v3`;
 const ASSETS = [
   './',
   './index.html',

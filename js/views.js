@@ -103,6 +103,29 @@ function renderPhotoCard(photo, getPhotoUrl, { editable = false, onRemove } = {}
   return el('div', { className: 'photo-card' }, img, removeButton, confirmBox);
 }
 
+export function renderUnsavedBanner({ failedSaves = [], retrying = false, onRetry }) {
+  const items = Array.isArray(failedSaves) ? failedSaves : [];
+  const headline =
+    items.length === 1
+      ? `保存できませんでした（${formatDisplayDate(items[0].date, { includeYear: false })}の日記）`
+      : `保存できませんでした（${items.length}件の日記）`;
+  const detail = items.length > 0 && items[items.length - 1].errorMessage ? items[items.length - 1].errorMessage : '';
+
+  return el(
+    'section',
+    { className: 'alert-box', role: 'alert', 'data-unsaved-banner': 'true' },
+    el('p', { textContent: headline }),
+    detail ? el('p', { textContent: detail }) : null,
+    el('button', {
+      type: 'button',
+      className: 'btn btn-primary',
+      textContent: retrying ? '保存しています…' : 'もう一度保存する',
+      disabled: Boolean(retrying),
+      onClick: onRetry
+    })
+  );
+}
+
 export function renderFatalErrorView({ message, onRetry }) {
   return el(
     'main',
@@ -344,16 +367,21 @@ export function renderWriteView({
     errorBox.hidden = false;
   }
 
-  function setSpeechState({ listening = false, interimText = '', fallbackMessage = '' } = {}) {
+  function setSpeechState({ listening = false, interimText = '', fallbackMessage } = {}) {
     speechPanel.hidden = !listening;
     speechButton.hidden = listening;
     speechInterim.textContent = interimText || '';
-    if (fallbackMessage && !listening) {
-      speechFallbackText.textContent = fallbackMessage;
-      speechFallbackPanel.hidden = false;
-    } else {
+    if (listening) {
       speechFallbackText.textContent = '';
       speechFallbackPanel.hidden = true;
+    } else if (typeof fallbackMessage === 'string') {
+      if (fallbackMessage) {
+        speechFallbackText.textContent = fallbackMessage;
+        speechFallbackPanel.hidden = false;
+      } else {
+        speechFallbackText.textContent = '';
+        speechFallbackPanel.hidden = true;
+      }
     }
   }
 

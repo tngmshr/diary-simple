@@ -6,12 +6,13 @@ import {
   appendSpokenText,
   buildDiaryList,
   buildHash,
+  createEntrySaveCoordinator,
   formatDateKey,
   getAdjacentDates,
   getYearFromDateKey,
   groupDiaryListByYear,
   isActivePhoto,
-  newId,
+  mergeReloadedEntries,
   paginateItems,
   parseHash
 } from './core.js';
@@ -31,6 +32,7 @@ import {
   renderHomeView,
   renderListView,
   renderReadView,
+  renderUnsavedBanner,
   renderWriteView
 } from './views.js';
 
@@ -47,6 +49,17 @@ const state = {
 
 let writeSession = null;
 let listScrollY = 0;
+let appInitialized = false;
+let refreshSeq = 0;
+let retryingFailedSaves = false;
+
+const saveCoordinator = createEntrySaveCoordinator({
+  getEntry: getEntryByDate,
+  upsertEntry: upsertEntryInMemory,
+  saveEntry,
+  formatError: formatDbError,
+  onFailedChange: () => syncUnsavedBanner()
+});
 
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
@@ -93,9 +106,50 @@ function clearAppRoot() {
   }
 }
 
+function syncUnsavedBanner() {
+  const root = appRoot.firstElementChild;
+  if (!root) return;
+  const existing = root.querySelector('[data-unsaved-banner="true"]');
+  if (existing) {
+    existing.remove();
+  }
+  const failedSaves = saveCoordinator.getFailedSaves();
+  if (failedSaves.length === 0) return;
+
+  const banner = renderUnsavedBanner({
+    failedSaves,
+    retrying: retryingFailedSaves,
+    onRetry: () => {
+      void handleRetryFailedSaves();
+    }
+  });
+
+  const topBar = root.querySelector('.top-bar');
+  if (topBar && topBar.parentNode === root) {
+    root.insertBefore(banner, topBar.nextSibling);
+  } else {
+    root.insertBefore(banner, root.firstChild);
+  }
+}
+
+async function handleRetryFailedSaves() {
+  if (retryingFailedSaves) return;
+  retryingFailedSaves = true;
+  syncUnsavedBanner();
+  try {
+    await saveCoordinator.retryFailedSaves({
+      activeSession: writeSession ? writeSession.saveSession : null
+    });
+  } finally {
+    retryingFailedSaves = false;
+    syncUnsavedBanner();
+  }
+}
+
 function renderNode(node) {
   clearAppRoot();
   appRoot.appendChild(node);
+  syncUnsavedBanner();
 }
 
 function shouldIncludeYear(date) {
@@ -111,86 +165,12 @@ function clearWriteTimer(session) {
   }
 }
 
-function buildVersionSnapshotIfNeeded(session, currentText, nowIso) {
-  if (session.versionSaved || session.versionPending) return null;
-  if (!session.initialText || session.initialText.trim().length === 0) return null;
-  if (currentText === session.initialText) return null;
-  return {
-    id: newId(),
-    date: session.date,
-    text: session.initialText,
-    savedAt: nowIso
-  };
-}
-
-function flushWriteSession(session, { updateUi = true } = {}) {
-  if (!session) return Promise.resolve(true);
-  clearWriteTimer(session);
-
-  const currentText = session.currentText;
-  if (currentText === session.lastSavedText && !session.saveFailed) {
-    return session.inFlightPromise || Promise.resolve(true);
-  }
-
-  const nowIso = new Date().toISOString();
-  const existing = getEntryByDate(session.date);
-  const entry = {
-    id: session.date,
-    text: currentText,
-    createdAt: existing && existing.createdAt ? existing.createdAt : nowIso,
-    updatedAt: nowIso
-  };
-
-  const versionSnapshot = buildVersionSnapshotIfNeeded(session, currentText, nowIso);
-  if (versionSnapshot) {
-    session.versionPending = true;
-  }
-
-  const revision = session.revision;
-  if (updateUi && writeSession === session) {
-    session.view.setSaveStatus('保存しています…', 'saving');
-  }
-
-  const promise = saveEntry(entry, versionSnapshot)
-    .then(() => {
-      if (versionSnapshot) {
-        session.versionSaved = true;
-        session.versionPending = false;
-      }
-      upsertEntryInMemory(entry);
-      if (revision >= session.lastSavedRevision) {
-        session.lastSavedText = currentText;
-        session.lastSavedRevision = revision;
-      }
-      session.saveFailed = false;
-      if (writeSession === session && session.revision === revision) {
-        session.view.setSaveError('');
-        session.view.setSaveStatus('保存しました', 'ok');
-      }
-      return true;
-    })
-    .catch(error => {
-      if (versionSnapshot) {
-        session.versionPending = false;
-      }
-      session.saveFailed = true;
-      if (writeSession === session) {
-        session.view.setSaveStatus('保存できませんでした', 'error');
-        session.view.setSaveError(formatDbError(error));
-      }
-      return false;
-    });
-
-  session.inFlightPromise = promise;
-  return promise;
-}
-
 function scheduleAutosave(session) {
   clearWriteTimer(session);
   session.timerId = window.setTimeout(() => {
     session.timerId = null;
     if (!session.isComposing) {
-      void flushWriteSession(session);
+      void session.saveSession.flush();
     }
   }, AUTOSAVE_DELAY_MS);
 }
@@ -198,12 +178,14 @@ function scheduleAutosave(session) {
 function leaveWriteSession() {
   if (!writeSession) return;
   const session = writeSession;
-  writeSession = null;
-  session.speech.stop();
+  session.speech.stop({ immediate: true });
   clearWriteTimer(session);
-  if (session.currentText !== session.lastSavedText) {
-    void flushWriteSession(session, { updateUi: false });
+  if (session.isComposing) {
+    session.isComposing = false;
+    session.saveSession.setText(session.view.textarea.value, { markSaving: false });
   }
+  writeSession = null;
+  void session.saveSession.leave();
 }
 
 function goBackFallback() {
@@ -274,25 +256,33 @@ function renderWrite(date) {
 
   const session = {
     date,
-    initialText,
-    currentText: initialText,
-    lastSavedText: initialText,
-    revision: 0,
-    lastSavedRevision: 0,
     timerId: null,
     isComposing: false,
-    versionSaved: false,
-    versionPending: false,
-    saveFailed: false,
-    inFlightPromise: null,
     view: null,
-    speech: null
+    speech: null,
+    saveSession: null
   };
+
+  session.saveSession = saveCoordinator.createSession({
+    date,
+    initialText,
+    onStatusChange: ({ status, message }) => {
+      if (writeSession !== session || !session.view) return;
+      if (status === 'saving') {
+        session.view.setSaveStatus(message || '保存しています…', 'saving');
+      } else if (status === 'ok') {
+        session.view.setSaveError('');
+        session.view.setSaveStatus(message || '保存しました', 'ok');
+      } else if (status === 'error') {
+        session.view.setSaveStatus(message || '保存できませんでした', 'error');
+      }
+    }
+  });
 
   session.speech = createSpeechController({
     onStart: () => {
       if (writeSession !== session) return;
-      session.view.setSpeechState({ listening: true, interimText: '' });
+      session.view.setSpeechState({ listening: true, interimText: '', fallbackMessage: '' });
     },
     onInterim: interimText => {
       if (writeSession !== session) return;
@@ -302,9 +292,7 @@ function renderWrite(date) {
       if (writeSession !== session) return;
       const nextText = appendSpokenText(session.view.textarea.value, finalText);
       session.view.textarea.value = nextText;
-      session.currentText = nextText;
-      session.revision += 1;
-      session.view.setSaveStatus('保存しています…', 'saving');
+      session.saveSession.setText(nextText, { markSaving: true });
       scheduleAutosave(session);
     },
     onEnd: () => {
@@ -330,10 +318,8 @@ function renderWrite(date) {
     maxPhotos: MAX_PHOTOS_PER_DAY,
     onBack: handleBackButton,
     onInput: event => {
-      session.currentText = event.target.value;
-      session.revision += 1;
+      session.saveSession.setText(event.target.value, { markSaving: !session.isComposing });
       if (session.isComposing) return;
-      session.view.setSaveStatus('保存しています…', 'saving');
       scheduleAutosave(session);
     },
     onCompositionStart: () => {
@@ -342,16 +328,14 @@ function renderWrite(date) {
     },
     onCompositionEnd: event => {
       session.isComposing = false;
-      session.currentText = event.target.value;
-      session.revision += 1;
-      session.view.setSaveStatus('保存しています…', 'saving');
+      session.saveSession.setText(event.target.value, { markSaving: true });
       scheduleAutosave(session);
     },
     onStartSpeech: () => {
       session.speech.start();
     },
     onStopSpeech: () => {
-      session.speech.stop();
+      void session.speech.stop();
     },
     onSelectPhotos: async files => {
       const targetDate = session.date;
@@ -418,13 +402,16 @@ function renderWrite(date) {
       }
     },
     onFinish: async () => {
-      session.speech.stop();
+      session.view.setFinishing(true);
+      clearWriteTimer(session);
+      await session.speech.stop();
+      if (writeSession !== session) return;
+      clearWriteTimer(session);
       if (session.isComposing) {
         session.isComposing = false;
-        session.currentText = session.view.textarea.value;
+        session.saveSession.setText(session.view.textarea.value, { markSaving: false });
       }
-      session.view.setFinishing(true);
-      const ok = await flushWriteSession(session, { updateUi: true });
+      const ok = await session.saveSession.flush({ updateUi: true });
       if (writeSession !== session) return;
       session.view.setFinishing(false);
       if (ok) {
@@ -436,6 +423,9 @@ function renderWrite(date) {
   session.view = view;
   writeSession = session;
   renderNode(view.root);
+  if (session.saveSession.saveFailed) {
+    view.setSaveStatus('保存できませんでした', 'error');
+  }
 }
 
 function renderDone(date) {
@@ -448,7 +438,7 @@ function renderDone(date) {
   renderNode(view);
 }
 
-function renderList() {
+function renderList({ preserveScroll = false } = {}) {
   const allItems = buildDiaryList(state.entries, state.photos);
   const { visible, hasMore } = paginateItems(allItems, state.listVisibleCount);
   const groups = groupDiaryListByYear(visible);
@@ -464,7 +454,7 @@ function renderList() {
     onLoadMore: () => {
       const y = window.scrollY;
       state.listVisibleCount += LIST_PAGE_SIZE;
-      renderList();
+      renderList({ preserveScroll: true });
       window.scrollTo(0, y);
     },
     onWriteToday: () => {
@@ -472,10 +462,12 @@ function renderList() {
     }
   });
   renderNode(view);
-  window.scrollTo(0, listScrollY);
+  if (!preserveScroll) {
+    window.scrollTo(0, listScrollY);
+  }
 }
 
-function renderRead(date) {
+function renderRead(date, { preserveScroll = false } = {}) {
   const allItems = buildDiaryList(state.entries, state.photos);
   const sortedDatesDesc = allItems.map(item => item.date);
   const { prevDate, nextDate } = getAdjacentDates(sortedDatesDesc, date);
@@ -495,7 +487,9 @@ function renderRead(date) {
     onEditDate: () => navigateWithState({ name: 'write', date })
   });
   renderNode(view);
-  window.scrollTo(0, 0);
+  if (!preserveScroll) {
+    window.scrollTo(0, 0);
+  }
 }
 
 function renderRoute(route) {
@@ -534,11 +528,52 @@ function handleLocationChange() {
 
 function handleLeaveLifecycle() {
   if (!writeSession) return;
-  writeSession.speech.stop();
-  clearWriteTimer(writeSession);
-  if (writeSession.currentText !== writeSession.lastSavedText) {
-    void flushWriteSession(writeSession, { updateUi: true });
+  const session = writeSession;
+  session.speech.stop({ immediate: true });
+  clearWriteTimer(session);
+  if (session.isComposing) {
+    session.isComposing = false;
+    session.saveSession.setText(session.view.textarea.value, { markSaving: false });
   }
+  if (session.saveSession.shouldFlushOnLifecycle()) {
+    void session.saveSession.flush({ updateUi: true });
+  }
+}
+
+async function refreshNonWriteView() {
+  if (!appInitialized || state.currentRoute.name === 'write' || writeSession) return;
+  const seq = ++refreshSeq;
+  const protectedBeforeLoad = saveCoordinator.getProtectedDates();
+  let data;
+  try {
+    data = await loadAll();
+  } catch {
+    return;
+  }
+  if (seq !== refreshSeq || state.currentRoute.name === 'write' || writeSession) return;
+
+  state.entries = mergeReloadedEntries(
+    state.entries,
+    data.entries,
+    new Set([...protectedBeforeLoad, ...saveCoordinator.getProtectedDates()])
+  );
+  state.photos = mergeReloadedEntries(state.photos, data.photos);
+  state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+  applyFontSize(state.settings.fontSize);
+
+  const scrollX = window.scrollX;
+  const scrollY = window.scrollY;
+  const route = state.currentRoute;
+  if (route.name === 'home') {
+    renderHome();
+  } else if (route.name === 'list') {
+    renderList({ preserveScroll: true });
+  } else if (route.name === 'read') {
+    renderRead(route.date, { preserveScroll: true });
+  } else if (route.name === 'done') {
+    renderDone(route.date);
+  }
+  window.scrollTo(scrollX, scrollY);
 }
 
 async function startApp() {
@@ -548,6 +583,7 @@ async function startApp() {
     state.photos = data.photos;
     state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
     applyFontSize(state.settings.fontSize);
+    appInitialized = true;
 
     const initialRoute = parseHash(window.location.hash);
     if (!window.location.hash) {
@@ -569,11 +605,20 @@ window.addEventListener('hashchange', handleLocationChange);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     handleLeaveLifecycle();
+  } else if (document.visibilityState === 'visible') {
+    void refreshNonWriteView();
   }
 });
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', event => {
   handleLeaveLifecycle();
-  photoUrls.revokeAll();
+  if (!event.persisted) {
+    photoUrls.revokeAll();
+  }
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) {
+    void refreshNonWriteView();
+  }
 });
 
 registerServiceWorker();

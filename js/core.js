@@ -238,6 +238,356 @@ export function createSaveQueue(saveFn) {
   };
 }
 
+export function mergeReloadedEntries(currentEntries = [], reloadedEntries = [], protectedDates = new Set()) {
+  const byId = new Map();
+  for (const entry of reloadedEntries) {
+    if (!entry || !entry.id) continue;
+    byId.set(entry.id, entry);
+  }
+  const protectedSet = protectedDates instanceof Set ? protectedDates : new Set(protectedDates);
+  for (const entry of currentEntries) {
+    if (!entry || !entry.id) continue;
+    const reloaded = byId.get(entry.id);
+    // 読み込み中に保存が終わった日は、読み込んだ内容の方が古いことがある。新しい方を残す。
+    const isNewer = !reloaded || String(entry.updatedAt || '') > String(reloaded.updatedAt || '');
+    if (protectedSet.has(entry.id) || isNewer) {
+      byId.set(entry.id, entry);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+export function createEntrySaveCoordinator({
+  getEntry,
+  upsertEntry,
+  saveEntry,
+  formatError = err => (err && err.message ? String(err.message) : '保存できませんでした。'),
+  now = () => new Date().toISOString(),
+  makeId = newId,
+  onFailedChange = () => {}
+} = {}) {
+  let seqCounter = 0;
+  const latestSeqByDate = new Map();
+  const lastSavedSeqByDate = new Map();
+  const inFlightByDate = new Map();
+  const failedByDate = new Map();
+
+  function decrementInFlight(date) {
+    const next = Math.max(0, (inFlightByDate.get(date) || 0) - 1);
+    if (next === 0) {
+      inFlightByDate.delete(date);
+    } else {
+      inFlightByDate.set(date, next);
+    }
+  }
+
+  function getFailedSaves() {
+    return Array.from(failedByDate.values()).map(({ date, entry, errorMessage }) => ({
+      date,
+      entry,
+      errorMessage
+    }));
+  }
+
+  function getProtectedDates() {
+    const dates = new Set();
+    for (const [date, count] of inFlightByDate.entries()) {
+      if (count > 0) dates.add(date);
+    }
+    for (const date of failedByDate.keys()) {
+      dates.add(date);
+    }
+    return dates;
+  }
+
+  function createSession({ date, initialText = '', onStatusChange = () => {} }) {
+    const existingFailed = failedByDate.get(date) || null;
+    const state = {
+      date,
+      initialText,
+      currentText: initialText,
+      lastSavedText: initialText,
+      lastRequestedText: initialText,
+      inFlightCount: 0,
+      latestRequestSeq: 0,
+      lastSavedSeq: 0,
+      lastInFlightPromise: null,
+      versionSaved: false,
+      versionPending: false,
+      carryoverVersionSnapshot: existingFailed ? existingFailed.versionSnapshot : null,
+      saveFailed: Boolean(existingFailed),
+      statusDirty: false,
+      active: true
+    };
+
+    function buildVersionSnapshot(currentText, nowIso) {
+      if (state.versionSaved || state.versionPending) return null;
+      if (state.carryoverVersionSnapshot) return state.carryoverVersionSnapshot;
+      if (!state.initialText || state.initialText.trim().length === 0) return null;
+      if (currentText === state.initialText) return null;
+      return {
+        id: makeId(),
+        date,
+        text: state.initialText,
+        savedAt: nowIso
+      };
+    }
+
+    function needsSave() {
+      if (state.saveFailed) return true;
+      if (state.currentText !== state.lastRequestedText) return true;
+      if (state.currentText !== state.lastSavedText && state.inFlightCount === 0) return true;
+      return false;
+    }
+
+    function setText(text, { markSaving = true } = {}) {
+      state.currentText = text;
+      if (markSaving && state.active) {
+        state.statusDirty = true;
+        onStatusChange({ status: 'saving', message: '保存しています…', error: '' });
+      }
+    }
+
+    function shouldFlushOnLifecycle() {
+      return needsSave() || state.statusDirty;
+    }
+
+    function flush({ updateUi = true } = {}) {
+      if (!needsSave()) {
+        if (state.inFlightCount > 0) {
+          return state.lastInFlightPromise || Promise.resolve(true);
+        }
+        state.statusDirty = false;
+        if (updateUi && state.active) {
+          onStatusChange({ status: 'ok', message: '保存しました', error: '' });
+        }
+        return Promise.resolve(true);
+      }
+
+      const currentText = state.currentText;
+      const nowIso = now();
+      const existing = typeof getEntry === 'function' ? getEntry(date) : null;
+      const entry = {
+        id: date,
+        text: currentText,
+        createdAt: existing && existing.createdAt ? existing.createdAt : nowIso,
+        updatedAt: nowIso
+      };
+
+      const versionSnapshot = buildVersionSnapshot(currentText, nowIso);
+      if (versionSnapshot) {
+        state.versionPending = true;
+      }
+
+      const seq = ++seqCounter;
+      latestSeqByDate.set(date, seq);
+      state.latestRequestSeq = seq;
+      state.lastRequestedText = currentText;
+      state.inFlightCount += 1;
+      inFlightByDate.set(date, (inFlightByDate.get(date) || 0) + 1);
+
+      if (typeof upsertEntry === 'function') {
+        upsertEntry(entry);
+      }
+
+      if (updateUi && state.active) {
+        state.statusDirty = true;
+        onStatusChange({ status: 'saving', message: '保存しています…', error: '' });
+      }
+
+      const promise = Promise.resolve()
+        .then(() => saveEntry(entry, versionSnapshot))
+        .then(() => {
+          state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+          decrementInFlight(date);
+
+          if (versionSnapshot) {
+            state.versionSaved = true;
+            state.versionPending = false;
+            state.carryoverVersionSnapshot = null;
+          }
+
+          if (seq >= (lastSavedSeqByDate.get(date) || 0)) {
+            lastSavedSeqByDate.set(date, seq);
+          }
+
+          if (seq >= (latestSeqByDate.get(date) || 0)) {
+            if (typeof upsertEntry === 'function') {
+              upsertEntry(entry);
+            }
+            if (failedByDate.delete(date)) {
+              onFailedChange(getFailedSaves());
+            }
+          }
+
+          if (seq >= state.lastSavedSeq) {
+            state.lastSavedSeq = seq;
+            state.lastSavedText = currentText;
+          }
+
+          if (seq >= state.latestRequestSeq) {
+            state.saveFailed = false;
+          }
+
+          if (
+            state.active &&
+            !state.saveFailed &&
+            state.currentText === state.lastSavedText &&
+            state.currentText === state.lastRequestedText &&
+            (state.inFlightCount === 0 || seq >= state.latestRequestSeq)
+          ) {
+            state.statusDirty = false;
+            onStatusChange({ status: 'ok', message: '保存しました', error: '' });
+          }
+
+          return true;
+        })
+        .catch(error => {
+          state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+          decrementInFlight(date);
+
+          if (versionSnapshot) {
+            state.versionPending = false;
+          }
+
+          const isLatestForDate = seq >= (latestSeqByDate.get(date) || 0);
+          if (isLatestForDate) {
+            const errorMessage = formatError(error);
+            failedByDate.set(date, {
+              date,
+              entry,
+              versionSnapshot,
+              errorMessage,
+              seq
+            });
+            onFailedChange(getFailedSaves());
+
+            if (seq >= state.latestRequestSeq) {
+              state.saveFailed = true;
+            }
+            if (state.active && seq >= state.latestRequestSeq) {
+              state.statusDirty = false;
+              onStatusChange({ status: 'error', message: '保存できませんでした', error: errorMessage });
+            }
+          }
+
+          return false;
+        });
+
+      state.lastInFlightPromise = promise;
+      return promise;
+    }
+
+    function leave() {
+      state.active = false;
+      if (needsSave()) {
+        return flush({ updateUi: false });
+      }
+      return state.lastInFlightPromise || Promise.resolve(true);
+    }
+
+    return {
+      get date() {
+        return state.date;
+      },
+      get currentText() {
+        return state.currentText;
+      },
+      get lastSavedText() {
+        return state.lastSavedText;
+      },
+      get lastRequestedText() {
+        return state.lastRequestedText;
+      },
+      get active() {
+        return state.active;
+      },
+      get saveFailed() {
+        return state.saveFailed;
+      },
+      setText,
+      shouldFlushOnLifecycle,
+      flush,
+      leave
+    };
+  }
+
+  async function retryFailedSaves({ activeSession = null } = {}) {
+    const items = Array.from(failedByDate.values());
+    for (const item of items) {
+      if (activeSession && activeSession.active && activeSession.date === item.date) {
+        await activeSession.flush({ updateUi: true });
+        continue;
+      }
+
+      const latestSeq = latestSeqByDate.get(item.date) || 0;
+      if (item.seq < latestSeq) {
+        const lastSavedSeq = lastSavedSeqByDate.get(item.date) || 0;
+        if (lastSavedSeq >= latestSeq && failedByDate.delete(item.date)) {
+          onFailedChange(getFailedSaves());
+        }
+        continue;
+      }
+
+      const retrySeq = ++seqCounter;
+      latestSeqByDate.set(item.date, retrySeq);
+      inFlightByDate.set(item.date, (inFlightByDate.get(item.date) || 0) + 1);
+
+      const nowIso = now();
+      const existing = typeof getEntry === 'function' ? getEntry(item.date) : null;
+      const baseEntry = existing || item.entry;
+      const retryEntry = {
+        ...baseEntry,
+        id: item.date,
+        createdAt:
+          existing && existing.createdAt
+            ? existing.createdAt
+            : item.entry && item.entry.createdAt
+              ? item.entry.createdAt
+              : nowIso,
+        updatedAt: nowIso
+      };
+
+      try {
+        await saveEntry(retryEntry, item.versionSnapshot);
+        decrementInFlight(item.date);
+        if (retrySeq >= (lastSavedSeqByDate.get(item.date) || 0)) {
+          lastSavedSeqByDate.set(item.date, retrySeq);
+        }
+        if (retrySeq >= (latestSeqByDate.get(item.date) || 0)) {
+          if (typeof upsertEntry === 'function') {
+            upsertEntry(retryEntry);
+          }
+          if (failedByDate.delete(item.date)) {
+            onFailedChange(getFailedSaves());
+          }
+        }
+      } catch (error) {
+        decrementInFlight(item.date);
+        if (retrySeq >= (latestSeqByDate.get(item.date) || 0)) {
+          const errorMessage = formatError(error);
+          failedByDate.set(item.date, {
+            date: item.date,
+            entry: retryEntry,
+            versionSnapshot: item.versionSnapshot,
+            errorMessage,
+            seq: retrySeq
+          });
+          onFailedChange(getFailedSaves());
+        }
+      }
+    }
+    return failedByDate.size === 0;
+  }
+
+  return {
+    createSession,
+    getFailedSaves,
+    getProtectedDates,
+    retryFailedSaves
+  };
+}
+
 export function parseHash(hash = '') {
   const raw = typeof hash === 'string' ? hash.replace(/^#/, '') : '';
   const cleaned = raw.replace(/^\/+/, '');
